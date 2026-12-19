@@ -17,159 +17,102 @@ class ilut_preconditioner final : public preconditioner_base<T> {
     using typename preconditioner_base<T>::entity_t;
     using typename preconditioner_base<T>::floating_point_t;
 
-    metamath::linear::sparse_matrix<T, I, J> _matrix;
-    floating_point_t _tau;
-    size_t _p;
+    metamath::linear::sparse_matrix<T, I, J> _ilut;
 
-    void compute() {
-        const size_t n = _matrix.rows();
-        std::map<size_t, entity_t> w;
-        std::vector<std::map<size_t, entity_t>> lu_rows(n);
+    static constexpr T Epsilon = std::numeric_limits<T>::epsilon();
 
-        for (const size_t i : std::ranges::iota_view{ 0zu, n }) {
-            w.clear();
+    floating_point_t fill_vector_and_calc_norm(std::vector<entity_t>& w, const metamath::linear::sparse_matrix<T, I, J>& matrix,
+                                               const size_t row) {
+        floating_point_t norm = 0;
+        for (const size_t s : matrix.portrait.shifts_range(row)) {
+            const size_t j = matrix.portrait.indices[s];
+            w[j] = matrix.values[s];
+            norm += metamath::functions::power<2>(matrix.values[s]);
+        }
+        return std::sqrt(norm);
+    }
 
-            entity_t norm = 0;
-            for (const size_t s : _matrix.portrait.shifts_range(i)) { // диапазон элементов строки
-                const size_t j = _matrix.portrait.indices[s];         // номера столбцов
-                w[j] = _matrix.values[s];
-                norm += w[j] * w[j];
-            }
-            norm = std::sqrt(norm) * _tau;
-            for (auto& element : w) {
-                const size_t k = element.first; // номер столбцап
-                auto& wk = element.second;      // значение в этом столбце
+    void compute(metamath::linear::sparse_matrix<T, I, J>&& matrix, const floating_point_t tau, const J p) {
+        _ilut.portrait.indices.resize(p * matrix.rows(), 0);
+        _ilut.values.resize(p * matrix.rows(), entity_t{});
 
-                if (k >= i) {
-                    break;
-                }
+        std::vector<I> indices;
+        indices.reserve(matrix.cols());
+        std::vector<entity_t> w(matrix.cols());
+        for (const size_t row : std::ranges::iota_view{ 0zu, matrix.rows() }) {
+            indices.clear();
+            std::fill(w.begin(), w.end(), entity_t{});
+            const floating_point_t norm = tau * fill_vector_and_calc_norm(w, matrix, row);
 
-                if (std::abs(wk) <= 2.2e-16) {
+            for (const size_t k : std::ranges::iota_view{ 0zu, row }) {
+                if (std::abs(w[k]) <= Epsilon)
                     continue;
-                }
-
-                if (std::abs(lu_rows[k][k]) <= 2.2e-16) {
-                    throw std::runtime_error{ "Zero diagonal element" };
-                }
-                wk /= lu_rows[k][k];
-                for (auto& element : lu_rows[k]) {
-                    const size_t j = element.first; // номер столбцап
-                    auto& u_kj = element.second;
-                    if (j > k) {
-                        w[j] -= wk * u_kj;
-                    }
-                }
+                w[k] /= _ilut(k, k);
+                for (const size_t s : _ilut.portrait.shifts_range(k))
+                    if (const size_t j = _ilut.portrait.indices[s]; j > k)
+                        w[j] -= w[k] * _ilut(k, j);
             }
 
-            // Сортируем
-            std::vector<size_t> indices;
-            std::vector<size_t> remove;
+            for (const size_t col : std::ranges::iota_view{ 0zu, matrix.cols() })
+                if (row != col && std::abs(w[col]) > norm)
+                    indices.push_back(col);
 
-            for (const auto& element : w) {
+            const auto sort_predicate = [&w](const size_t a, const size_t b) noexcept { return std::abs(w[a]) > std::abs(w[b]); };
+            std::sort(indices.begin(), indices.end(), sort_predicate);
+            indices.resize(std::min(p - 1, indices.size()));
+            indices.push_back(row); // diagonal element
+            std::sort(indices.begin(), indices.end());
 
-                const size_t j = element.first;
-                const auto& wj = element.second;
-
-                if (j != i) {
-                    if (std::abs(wj) < norm || std::abs(wj) <= 2.2e-16) {
-                        remove.push_back(j);
-                    } else {
-                        indices.push_back(j);
-                    }
-                }
-            }
-
-            // удаляем маленькие элементы
-            for (const size_t j : remove) {
-                w.erase(j);
-            }
-            // отбрасывание по p
-            if (indices.size() > _p) {
-
-                std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) { return std::abs(w[a]) > std::abs(w[b]); });
-
-                for (size_t j = _p; j < indices.size(); j++) {
-                    w.erase(indices[j]);
-                }
-            }
-
-            if (std::abs(w[i]) <= 2.2e-16) {
-                throw std::runtime_error{ "Invalid diagonal element" };
-            }
-            lu_rows[i] = std::move(w);
-        }
-
-        metamath::linear::sparse_matrix<T, I, J> lu_matrix(n, n);
-
-        lu_matrix.portrait.shifts[0] = 0;
-
-        for (const size_t i : std::ranges::iota_view{ 0zu, n }) {
-            lu_matrix.portrait.shifts[i + 1] = lu_matrix.portrait.shifts[i] + lu_rows[i].size();
-        }
-
-        // Выделяем память
-        lu_matrix.portrait.allocate_indices();
-        lu_matrix.allocate_values();
-
-        // Заполняем indices и values
-        for (const size_t i : std::ranges::iota_view{ 0zu, n }) {
-
-            size_t s = lu_matrix.portrait.shifts[i];
-
-            for (const auto& element : lu_rows[i]) {
-
-                lu_matrix.portrait.indices[s] = element.first;
-                lu_matrix.values[s] = element.second;
-
-                s++;
+            _ilut.portrait.shifts[row + 1] = _ilut.portrait.shifts[row];
+            for (const size_t col : indices) {
+                _ilut.portrait.indices[_ilut.portrait.shifts[row + 1]] = col;
+                _ilut.values[_ilut.portrait.shifts[row + 1]] = w[col];
+                ++_ilut.portrait.shifts[row + 1];
             }
         }
-
-        _matrix = std::move(lu_matrix);
+        _ilut.portrait.indices.resize(_ilut.non_zeros());
+        _ilut.portrait.indices.shrink_to_fit();
+        _ilut.values.resize(_ilut.non_zeros());
+        _ilut.values.shrink_to_fit();
     }
 
   public:
-    explicit ilut_preconditioner(metamath::linear::sparse_matrix<T, I, J>&& matrix, floating_point_t tau = 1e-7, size_t p = 40)
-        : _matrix{ std::move(matrix) }, _tau{ tau }, _p{ p } {
-
-        if (_matrix.rows() != _matrix.cols())
+    explicit ilut_preconditioner(metamath::linear::sparse_matrix<T, I, J>&& matrix, const floating_point_t tau = 1e-7,
+                                 const J p = 40)
+        : _ilut{ matrix.rows(), matrix.cols() } {
+        if (matrix.rows() != matrix.cols())
             throw std::invalid_argument{ "ILUT preconditioner requires a square matrix." };
-        validate_sparse_matrix(_matrix);
-        compute();
+        if (tau <= 0)
+            throw std::invalid_argument{ "ILUT preconditioner requires tau > 0." };
+        if (p < 2)
+            throw std::invalid_argument{ "ILUT preconditioner requires p >= 2." };
+        validate_sparse_matrix(matrix);
+        compute(std::move(matrix), tau, p);
     }
 
-    // Solves (L U) x = rhs via forward and backward substitution.
     std::vector<entity_t> solve(const std::vector<entity_t>& rhs) const override {
         if (rhs.size() != matrix().cols())
             throw std::invalid_argument{ "ILUT preconditioner requires rhs vector of the same size as the matrix." };
-        // LUx = b --> Ly=b --> Ux = y
 
-        const size_t n = _matrix.rows();
-        std::vector<entity_t> y = rhs;
-        // решаем Ly = b
+        std::vector<entity_t> result = rhs;
 
-        for (const size_t i : std::ranges::iota_view{ 0zu, rhs.size() }) {
-            for (const size_t s : _matrix.portrait.shifts_range(i)) {
-                if (const size_t j = _matrix.portrait.indices[s]; j < i) {
-                    y[i] -= _matrix.values[s] * y[j];
-                }
-            }
-        }
-        // Ux = y
+        for (const size_t i : std::ranges::iota_view{ 0zu, rhs.size() })
+            for (const size_t s : _ilut.portrait.shifts_range(i))
+                if (const size_t k = _ilut.portrait.indices[s]; k < i)
+                    result[i] -= _ilut.values[s] * result[k];
 
         for (const size_t i : std::ranges::iota_view{ 0zu, rhs.size() } | std::views::reverse) {
-            for (const size_t s : _matrix.portrait.shifts_range(i)) {
-                if (const size_t j = _matrix.portrait.indices[s]; j > i) {
-                    y[i] -= _matrix.values[s] * y[j];
-                }
-            }
-            y[i] /= _matrix(i, i);
+            for (const size_t s : _ilut.portrait.shifts_range(i))
+                if (const size_t j = _ilut.portrait.indices[s]; j > i)
+                    result[i] -= _ilut.values[s] * result[j];
+            result[i] /= _ilut(i, i);
         }
-        return y;
+
+        return result;
     }
 
     const metamath::linear::sparse_matrix<T, I, J>& matrix() const noexcept {
-        return _matrix;
+        return _ilut;
     };
 };
 
