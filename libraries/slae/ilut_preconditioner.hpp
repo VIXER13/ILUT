@@ -48,9 +48,13 @@ class ilut_preconditioner final : public preconditioner_base<T> {
                 if (std::abs(w[k]) <= Epsilon)
                     continue;
                 w[k] /= _ilut(k, k);
+                if (std::abs(w[k]) <= norm) {
+                    w[k] = entity_t{};
+                    continue;
+                }
                 for (const size_t s : _ilut.portrait.shifts_range(k))
                     if (const size_t j = _ilut.portrait.indices[s]; j > k)
-                        w[j] -= w[k] * _ilut(k, j);
+                        w[j] -= w[k] * _ilut.values[s];
             }
 
             for (const size_t col : std::ranges::iota_view{ 0zu, matrix.cols() })
@@ -77,7 +81,7 @@ class ilut_preconditioner final : public preconditioner_base<T> {
     }
 
   public:
-    explicit ilut_preconditioner(metamath::linear::sparse_matrix<T, I, J>&& matrix, const floating_point_t tau = 1e-7,
+    explicit ilut_preconditioner(metamath::linear::sparse_matrix<T, I, J>&& matrix, const floating_point_t tau = 1e-5,
                                  const J p = 40)
         : _ilut{ matrix.rows(), matrix.cols() } {
         if (matrix.rows() != matrix.cols())
