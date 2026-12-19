@@ -25,8 +25,8 @@ class ilut_preconditioner final : public preconditioner_base<T> {
                                                const size_t row) {
         floating_point_t norm = 0;
         for (const size_t s : matrix.portrait.shifts_range(row)) {
-            const size_t j = matrix.portrait.indices[s];
-            w[j] = matrix.values[s];
+            const size_t col = matrix.portrait.indices[s];
+            w[col] = matrix.values[s];
             norm += metamath::functions::power<2>(matrix.values[s]);
         }
         return std::sqrt(norm);
@@ -41,23 +41,27 @@ class ilut_preconditioner final : public preconditioner_base<T> {
         std::vector<entity_t> w(matrix.cols());
         for (const size_t row : std::ranges::iota_view{ 0zu, matrix.rows() }) {
             indices.clear();
-            std::fill(w.begin(), w.end(), entity_t{});
+            const size_t first_col_shift = matrix.portrait.shifts[row];
+            const size_t first_col = matrix.portrait.indices[first_col_shift];
+            std::fill(std::next(w.begin(), first_col), w.end(), entity_t{}); // TODO: find right border of vector w
             const floating_point_t norm = tau * fill_vector_and_calc_norm(w, matrix, row);
 
-            for (const size_t k : std::ranges::iota_view{ 0zu, row }) {
+            for (const size_t k : std::ranges::iota_view{ first_col, row }) {
                 if (std::abs(w[k]) <= Epsilon)
                     continue;
-                w[k] /= _ilut(k, k);
+                const size_t diagonal_shift = _ilut.portrait.shift(k, k);
+                w[k] /= _ilut.values[diagonal_shift];
                 if (std::abs(w[k]) <= norm) {
                     w[k] = entity_t{};
                     continue;
                 }
-                for (const size_t s : _ilut.portrait.shifts_range(k))
-                    if (const size_t j = _ilut.portrait.indices[s]; j > k)
-                        w[j] -= w[k] * _ilut.values[s];
+                for (const size_t s : std::ranges::iota_view{ diagonal_shift + 1, _ilut.portrait.shifts[k + 1] }) {
+                    const size_t col = _ilut.portrait.indices[s];
+                    w[col] -= w[k] * _ilut.values[s];
+                }
             }
 
-            for (const size_t col : std::ranges::iota_view{ 0zu, matrix.cols() })
+            for (const size_t col : std::ranges::iota_view{ first_col, matrix.cols() })
                 if (row != col && std::abs(w[col]) > norm)
                     indices.push_back(col);
 
@@ -81,8 +85,8 @@ class ilut_preconditioner final : public preconditioner_base<T> {
     }
 
   public:
-    explicit ilut_preconditioner(metamath::linear::sparse_matrix<T, I, J>&& matrix, const floating_point_t tau = 1e-5,
-                                 const J p = 40)
+    explicit ilut_preconditioner(metamath::linear::sparse_matrix<T, I, J>&& matrix, const floating_point_t tau = 1e-12,
+                                 const J p = 80)
         : _ilut{ matrix.rows(), matrix.cols() } {
         if (matrix.rows() != matrix.cols())
             throw std::invalid_argument{ "ILUT preconditioner requires a square matrix." };
