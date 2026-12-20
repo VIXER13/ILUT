@@ -36,14 +36,17 @@ class ilut_preconditioner final : public preconditioner_base<T> {
         _ilut.portrait.indices.resize(p * matrix.rows(), 0);
         _ilut.values.resize(p * matrix.rows(), entity_t{});
 
+        size_t last_col = 1;
         std::vector<I> indices;
         indices.reserve(matrix.cols());
         std::vector<entity_t> w(matrix.cols());
         for (const size_t row : std::ranges::iota_view{ 0zu, matrix.rows() }) {
             indices.clear();
             const size_t first_col_shift = matrix.portrait.shifts[row];
+            const size_t last_col_shift = matrix.portrait.shifts[row + 1] - 1;
             const size_t first_col = matrix.portrait.indices[first_col_shift];
-            std::fill(std::next(w.begin(), first_col), w.end(), entity_t{}); // TODO: find right border of vector w
+            last_col = std::max(last_col - 1, size_t(matrix.portrait.indices[last_col_shift])) + 1;
+            std::fill(std::next(w.begin(), first_col), std::next(w.begin(), last_col), entity_t{});
             const floating_point_t norm = tau * fill_vector_and_calc_norm(w, matrix, row);
 
             for (const size_t k : std::ranges::iota_view{ first_col, row }) {
@@ -61,7 +64,7 @@ class ilut_preconditioner final : public preconditioner_base<T> {
                 }
             }
 
-            for (const size_t col : std::ranges::iota_view{ first_col, matrix.cols() })
+            for (const size_t col : std::ranges::iota_view{ first_col, last_col })
                 if (row != col && std::abs(w[col]) > norm)
                     indices.push_back(col);
 
