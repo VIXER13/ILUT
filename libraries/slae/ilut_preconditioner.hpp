@@ -9,6 +9,7 @@
 
 #include <iostream>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace nonlocal::slae {
@@ -23,15 +24,21 @@ class ilut_preconditioner final : public preconditioner_base<T> {
 
     static constexpr T Epsilon = std::numeric_limits<T>::epsilon();
 
-    floating_point_t copy_row(const metamath::linear::sparse_matrix<T, I, J>& matrix, const size_t row) {
+    static floating_point_t row_norm(const metamath::linear::sparse_matrix<T, I, J>& matrix, const size_t row) {
         floating_point_t norm = 0;
+        for (const J shift : matrix.portrait.shifts_range(row))
+            norm += metamath::functions::power<2>(matrix.values[shift]);
+        return std::sqrt(norm);
+    }
+
+    void copy_row(const metamath::linear::sparse_matrix<T, I, J>& matrix, const size_t row) {
+        _ilut.portrait.shifts[row + 1] = _ilut.portrait.shifts[row];
         J& shift = _ilut.portrait.shifts[row + 1];
 
         size_t origin_shift = matrix.portrait.shifts[row];
         const size_t start_col = matrix.portrait.indices[origin_shift];
-        for (const size_t col : std::ranges::iota_view{ start_col, row + 1 }) { // fill L part
+        for (const size_t col : std::ranges::iota_view{ start_col, row + 1 }) {
             if (matrix.portrait.indices[origin_shift] == col) {
-                norm += metamath::functions::power<2>(matrix.values[origin_shift]);
                 _ilut.values[shift] = matrix.values[origin_shift];
                 ++origin_shift;
             }
@@ -39,30 +46,45 @@ class ilut_preconditioner final : public preconditioner_base<T> {
             ++shift;
         }
 
-        _diagonal_shift[row] = origin_shift - 1;
+        _diagonal_shift[row] = shift - 1;
 
-        size_t origin_shift_prev_row = row != 0 ? _diagonal_shift[row - 1] + 1 : matrix.portrait.shifts[row];
-        while (origin_shift < matrix.portrait.shifts[row + 1]) { // fill U part
-            if (origin_shift_prev_row < matrix.portrait.shifts[row] &&
-                matrix.portrait.indices[origin_shift_prev_row] < matrix.portrait.indices[origin_shift]) {
-                _ilut.portrait.indices[shift] = matrix.portrait.indices[origin_shift_prev_row];
-                ++origin_shift_prev_row;
-            } else {
-                norm += metamath::functions::power<2>(matrix.values[origin_shift]);
+        const auto cols_range = row == 0 ? matrix.portrait.indices_range(0) : matrix.portrait.indices_range(row - 1);
+        auto col_it = cols_range.empty() ? cols_range.end() : std::ranges::upper_bound(cols_range, row);
+        while (origin_shift < matrix.portrait.shifts[row + 1] || col_it < cols_range.end()) {
+            if (origin_shift < matrix.portrait.shifts[row + 1] && col_it < cols_range.end()) {
+                if (*col_it <= matrix.portrait.indices[origin_shift]) {
+                    if (*col_it == matrix.portrait.indices[origin_shift]) {
+                        _ilut.values[shift] = matrix.values[origin_shift];
+                        ++origin_shift;
+                    }
+                    _ilut.portrait.indices[shift] = *col_it;
+                    ++col_it;
+                } else {
+                    _ilut.portrait.indices[shift] = matrix.portrait.indices[origin_shift];
+                    _ilut.values[shift] = matrix.values[origin_shift];
+                    ++origin_shift;
+                }
+            } else if (origin_shift < matrix.portrait.shifts[row + 1]) {
                 _ilut.portrait.indices[shift] = matrix.portrait.indices[origin_shift];
                 _ilut.values[shift] = matrix.values[origin_shift];
                 ++origin_shift;
+            } else if (col_it < cols_range.end()) {
+                _ilut.portrait.indices[shift] = *col_it;
+                ++col_it;
             }
             ++shift;
         }
+    }
 
-        while (origin_shift_prev_row < matrix.portrait.shifts[row]) { // fill remaining U cols
-            _ilut.portrait.indices[shift] = matrix.portrait.indices[origin_shift_prev_row];
-            ++origin_shift_prev_row;
-            ++shift;
+    void factorize(const size_t row) {
+        for (const size_t k : std::ranges::iota_view{ 0zu, row }) {
+            if (_ilut.portrait.contains(row, k) && std::abs(_ilut(row, k)) > Epsilon) {
+                _ilut(row, k) *= _ilut(k, k);
+                for (const size_t j : std::ranges::iota_view{ k + 1, _ilut.cols() })
+                    if (_ilut.portrait.contains(row, j) && _ilut.portrait.contains(k, j))
+                        _ilut(row, j) -= _ilut(row, k) * _ilut(k, j);
+            }
         }
-
-        return std::sqrt(norm);
     }
 
     void eliminate_zeroes(const size_t row, const T norm) {
@@ -78,58 +100,47 @@ class ilut_preconditioner final : public preconditioner_base<T> {
         _ilut.portrait.shifts[row + 1] -= shift_back;
     }
 
+    void sort_by_values(const size_t row, const J p) {
+        const J begin = _ilut.portrait.shifts[row];
+        const J end = _ilut.portrait.shifts[row + 1];
+        auto values = std::ranges::subrange{ std::next(_ilut.values.begin(), begin), std::next(_ilut.values.begin(), end) };
+        auto indices = std::ranges::subrange{ std::next(_ilut.portrait.indices.begin(), begin),
+                                              std::next(_ilut.portrait.indices.begin(), end) };
+        auto values_indices = std::ranges::views::zip(values, indices);
+        std::ranges::nth_element(values_indices, std::next(values_indices.begin(), p - 1), [](const auto& lhs, const auto& rhs) {
+            return std::abs(std::get<0>(lhs)) > std::abs(std::get<0>(rhs));
+        });
+        _ilut.portrait.shifts[row + 1] = _ilut.portrait.shifts[row] + p;
+        indices[p - 1] = row;
+    }
+
+    void sort_by_indices(const size_t row) {
+        const J begin = _ilut.portrait.shifts[row];
+        const J end = _ilut.portrait.shifts[row + 1];
+        auto values = std::ranges::subrange{ std::next(_ilut.values.begin(), begin), std::next(_ilut.values.begin(), end) };
+        auto indices = std::ranges::subrange{ std::next(_ilut.portrait.indices.begin(), begin),
+                                              std::next(_ilut.portrait.indices.begin(), end) };
+        std::ranges::sort(std::ranges::views::zip(indices, values),
+                          [](const auto& lhs, const auto& rhs) { return std::get<0>(lhs) < std::get<0>(rhs); });
+        _diagonal_shift[row] = _ilut.portrait.shift(row, row);
+    }
+
     void compute(metamath::linear::sparse_matrix<T, I, J>&& matrix, const floating_point_t tau, const J p) {
         _ilut.portrait.indices.resize((p + 1) * matrix.rows(), 0); // +1 for additional memory usage
         _ilut.values.resize((p + 1) * matrix.rows(), entity_t{});
 
         for (const size_t row : std::ranges::iota_view{ 0zu, matrix.rows() }) {
-            std::cout << "row = " << row << std::endl;
-            const floating_point_t norm = tau * copy_row(matrix, row);
+            const floating_point_t norm = tau * row_norm(matrix, row);
+            copy_row(matrix, row);
+            factorize(row);
 
-            std::cout << "row copied" << std::endl;
-
-            for (const J sk : std::ranges::iota_view{ _ilut.portrait.shifts[row], _diagonal_shift[row] }) {
-                if (_ilut.values[sk] <= Epsilon)
-                    continue;
-                const I k = _ilut.portrait.indices[sk];
-                _ilut.values[sk] *= _ilut.values[_diagonal_shift[k]];
-                for (const J sj : std::ranges::iota_view{ _diagonal_shift[k] + 1, _ilut.portrait.shifts[k + 1] }) {
-                    const I j = _ilut.portrait.indices[sj];
-                    _ilut(row, j) -= _ilut.values[sk] * _ilut.values[sj]; // TODO: optimize access to _ilut(row, j)
-                }
-            }
-
-            std::cout << "row factorized" << std::endl;
-
-            eliminate_zeroes(row, norm);
-
-            std::cout << "zeroes eliminated" << std::endl;
-
+            // eliminate_zeroes(i, norm);
             const T diagonal_element = T{ 1 } / _ilut.values[_diagonal_shift[row]];
+            _ilut.values[_diagonal_shift[row]] = entity_t{};
             if (_ilut.portrait.non_zeros(row) > p) {
-                const J begin = _ilut.portrait.shifts[row];
-                const J end = _ilut.portrait.shifts[row + 1];
-                auto values = std::ranges::subrange{ std::next(_ilut.values.begin(), begin), ///
-                                                     std::next(_ilut.values.begin(), end)};  ///
-                auto indices = std::ranges::subrange{ std::next(_ilut.portrait.indices.begin(), begin),
-                                                      std::next(_ilut.portrait.indices.begin(), end) };
-                auto zip_values_pivot = std::ranges::views::zip(values, indices);
-                std::ranges::nth_element(zip_values_pivot, std::next(zip_values_pivot.begin(), p - 1), std::greater{},
-                                         [](const auto& pair) { return std::abs(pair.first); });
-
-                indices[p] = row;
-
-                values = std::ranges::subrange{ std::next(_ilut.values.begin(), begin), std::next(_ilut.values.begin(), p) };
-                indices = std::ranges::subrange{ std::next(_ilut.portrait.indices.begin(), begin),
-                                                 std::next(_ilut.portrait.indices.begin(), p) };
-                auto zip_indices_pivot = std::ranges::views::zip(indices, values);
-                std::ranges::sort(zip_indices_pivot, std::less{}, [](const auto& pair) { return pair.first; });
-
-                _diagonal_shift[row] = _ilut.portrait.shift(row, row);
+                sort_by_values(row, p);
+                sort_by_indices(row);
             }
-
-            std::cout << "sorted" << std::endl;
-
             _ilut.values[_diagonal_shift[row]] = diagonal_element;
         }
         _ilut.portrait.indices.resize(_ilut.non_zeros());

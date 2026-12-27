@@ -30,6 +30,11 @@ struct sparse_matrix final {
         return portrait.non_zeros();
     }
 
+    auto values_range(const size_t row) const {
+        portrait.check_row(row);
+        return std::ranges::subrange(&values[portrait.shifts[row]], &values[portrait.shifts[row + 1]]);
+    }
+
     void allocate_values() {
         values.resize(portrait.non_zeros(), T{});
     }
