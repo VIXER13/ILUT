@@ -77,12 +77,14 @@ class ilut_preconditioner final : public preconditioner_base<T> {
     }
 
     void factorize(const size_t row) {
-        for (const size_t k : std::ranges::iota_view{ 0zu, row }) {
-            if (_ilut.portrait.contains(row, k) && std::abs(_ilut(row, k)) > Epsilon) {
-                _ilut(row, k) *= _ilut(k, k);
-                for (const size_t j : std::ranges::iota_view{ k + 1, _ilut.cols() })
-                    if (_ilut.portrait.contains(row, j) && _ilut.portrait.contains(k, j))
-                        _ilut(row, j) -= _ilut(row, k) * _ilut(k, j);
+        for (const J sk : std::ranges::iota_view{ _ilut.portrait.shifts[row], _diagonal_shift[row] }) {
+            if (std::abs(_ilut.values[sk]) < Epsilon)
+                continue;
+            const I k = _ilut.portrait.indices[sk];
+            _ilut.values[sk] *= _ilut.values[_diagonal_shift[k]];
+            for (const J sj : std::ranges::iota_view{ sk + 1, _ilut.portrait.shifts[row + 1] }) {
+                if (const I j = _ilut.portrait.indices[sj]; _ilut.portrait.contains(k, j))
+                    _ilut.values[sj] -= _ilut.values[sk] * _ilut(k, j);
             }
         }
     }
@@ -133,11 +135,10 @@ class ilut_preconditioner final : public preconditioner_base<T> {
             const floating_point_t norm = tau * row_norm(matrix, row);
             copy_row(matrix, row);
             factorize(row);
-
             // eliminate_zeroes(i, norm);
             const T diagonal_element = T{ 1 } / _ilut.values[_diagonal_shift[row]];
-            _ilut.values[_diagonal_shift[row]] = entity_t{};
             if (_ilut.portrait.non_zeros(row) > p) {
+                _ilut.values[_diagonal_shift[row]] = entity_t{};
                 sort_by_values(row, p);
                 sort_by_indices(row);
             }
